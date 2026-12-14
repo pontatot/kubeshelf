@@ -54,6 +54,8 @@
     }
     .note { color: var(--muted); font-size: 0.875rem; margin: 10px 2px 32px; }
     h2 { font-size: 1.125rem; margin: 0 0 10px; }
+    .text { margin: 0 0 12px; max-width: 70ch; }
+    .text code { font-size: 0.875em; background: var(--code-bg); border-radius: 4px; padding: 1px 5px; }
     pre {
       background: var(--code-bg);
       border: 1px solid var(--border);
@@ -92,6 +94,18 @@ kwhere -p payments             # substring match: payments, payments-staging...
 kswitch staging -n payments-staging   # default kubeconfig + namespace
 kopen prod -n payments         # k9s on prod, directly in 'payments'
 kopen -n monitoring            # find the cluster(s) first, pick one if several</code></pre>
+
+    <h2>Pin one terminal</h2>
+    <p class="text">
+      <code>kswitch</code> changes the default for every shell. With <code>--here</code>, only the
+      current shell switches (it exports <code>KUBECONFIG</code>), so a terminal can stay on prod
+      while the others move around. Its namespace is its own too: <code>-n</code> there never
+      changes the kubeconfig file or the other shells.
+    </p>
+<pre><code>kswitch --here prod            # this shell only; other shells keep the default
+kswitch --here prod -n payments   # ... in 'payments', for this shell only
+kswitch --current              # shows the pin and the default
+kswitch --here -r              # unpin: back to the default</code></pre>
 
     <div class="links">
       <a href="https://github.com/pontatot/kubeshelf">Source on GitHub</a>

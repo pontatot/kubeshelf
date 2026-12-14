@@ -6,6 +6,20 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0]
+
+### Added
+- `kswitch --here <config>`: pin only the current shell to a config (exports `KUBECONFIG`,
+  through the zsh plugin's `kswitch` function), leaving the default symlink alone;
+  `kswitch --here -r` unpins. `--current`, `--list`, `-n` and completion follow the pin.
+  In a pinned shell the namespace (`-n`) is per shell: kept in a credential-free overlay
+  kubeconfig, never written to the config file, and deleted on unpin or shell exit.
+
+### Changed
+- When `KUBECONFIG` points directly at one of the config files (e.g. set by hand to
+  `~/.kube/prod.config`), `kswitch -n` now changes that config, the one the shell uses,
+  instead of the default symlink's target.
+
 ## [0.1.0]
 
 ### Added

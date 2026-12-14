@@ -292,6 +292,187 @@ test_kswitch_warns_when_kubeconfig_is_set() {
   [ -z "$err" ] || fail "no warning expected without KUBECONFIG: [$err]"
 }
 
+# --- kswitch --here ------------------------------------------------------------
+
+# kswitch --here as the zsh plugin runs it: shell code on fd 3, read into $code.
+# The "shell" is this test's process ($$, alive), so its overlay is not cleaned as stale.
+here() {
+  local f; f=$(mktemp)
+  KUBESHELF_EVAL_FD=3 KUBESHELF_SHELL_PID=$$ run kswitch "$@" 3>"$f"
+  code=$(cat "$f"); rm -f "$f"
+}
+overlay_of_test() { printf '%s\n' "$XDG_RUNTIME_DIR/kubeshelf/shell-$$.kubeconfig"; }
+# namespace kubectl uses with KUBECONFIG=$1
+kc_namespace() { KUBECONFIG="$1" "$REAL_KUBECTL" config view --minify -o jsonpath='{..namespace}'; }
+
+test_kswitch_here_pins_without_touching_symlink() {
+  make_cluster prod ok default
+  make_cluster staging ok default
+  run kswitch staging
+  here --here prod
+  assert_status 0
+  assert_out_has "Pinned this shell to: prod"
+  [ "$code" = "export KUBECONFIG=$(overlay_of_test):$KUBESHELF_CONFIG_DIR/prod.config" ] || fail "bad shell code: [$code]"
+  [ "$(readlink "$KUBESHELF_CONFIG_DIR/config")" = "$KUBESHELF_CONFIG_DIR/staging.config" ] || fail "symlink changed"
+  local srv; srv=$(KUBECONFIG="$(overlay_of_test):$KUBESHELF_CONFIG_DIR/prod.config" "$REAL_KUBECTL" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+  [ "$srv" = "https://prod.example.com:6443" ] || fail "pinned KUBECONFIG does not reach prod: [$srv]"
+}
+
+test_kswitch_here_overlay_has_no_credentials() {
+  make_cluster prod ok default
+  here --here prod
+  grep -q token "$(overlay_of_test)" && fail "overlay must not hold credentials"
+  [ "$(stat -c %a "$XDG_RUNTIME_DIR/kubeshelf")" = 700 ] || fail "overlay directory is not private"
+}
+
+test_kswitch_here_starts_with_file_namespace() {
+  make_cluster prod ok --ctx-ns payments default payments
+  here --here prod
+  assert_out_has "Namespace: payments"
+  [ "$(kc_namespace "$(overlay_of_test):$KUBESHELF_CONFIG_DIR/prod.config")" = payments ] || fail "pin should start in the file's namespace"
+}
+
+test_kswitch_here_unknown_config() {
+  make_cluster prod ok default
+  here --here nope
+  assert_status 1
+  assert_err_has "not found"
+  [ -z "$code" ] || fail "no shell code expected: [$code]"
+}
+
+test_kswitch_here_needs_plugin() {
+  make_cluster prod ok default
+  run kswitch --here prod
+  assert_status 1
+  assert_err_has "changes the calling shell"
+  assert_err_has "zsh plugin"
+  KUBESHELF_EVAL_FD=3 run kswitch --here prod   # fd 3 not open
+  assert_status 1
+}
+
+test_kswitch_here_needs_config() {
+  make_cluster prod ok default
+  here --here -n default
+  assert_status 1
+  assert_err_has "--here needs a CONFIG_NAME"
+}
+
+test_kswitch_here_namespace_is_per_shell() {
+  make_cluster prod ok default monitoring
+  here --here prod -n monitoring
+  assert_status 0
+  assert_out_has "Namespace of prod set to: monitoring (this shell only)"
+  [ -z "$(ctx_namespace prod)" ] || fail "prod.config must not be modified"
+  [ "$(kc_namespace "$(overlay_of_test):$KUBESHELF_CONFIG_DIR/prod.config")" = monitoring ] || fail "pinned shell not in monitoring"
+  [ -z "$(kc_namespace "$KUBESHELF_CONFIG_DIR/prod.config")" ] || fail "other shells must keep the file's namespace"
+}
+
+test_kswitch_here_bad_namespace_still_pins() {
+  make_cluster prod ok default
+  here --here prod -n nope
+  assert_status 1
+  assert_err_has "namespace 'nope' does not exist in prod"
+  [ -n "$code" ] || fail "the pin itself should still be applied"
+}
+
+test_kswitch_pinned_shell_namespace_stays_local() {
+  # kswitch -n (no --here) in a pinned shell changes only that shell's namespace
+  make_cluster prod ok default monitoring payments
+  make_cluster staging ok default
+  run kswitch staging
+  here --here prod
+  KUBECONFIG="$(overlay_of_test):$KUBESHELF_CONFIG_DIR/prod.config"; export KUBECONFIG
+  run kswitch -n monitoring
+  assert_status 0
+  assert_out_has "(this shell only)"
+  [ -z "$err" ] || fail "no warning expected: [$err]"
+  [ -z "$(ctx_namespace prod)" ] || fail "prod.config must not be modified"
+  [ "$(kc_namespace "$KUBECONFIG")" = monitoring ] || fail "pinned shell not in monitoring"
+  # another shell changing prod's saved namespace does not move the pinned one
+  KUBECONFIG='' run kswitch prod -n payments
+  [ "$(ctx_namespace prod)" = payments ] || fail "global -n should still write the file"
+  [ "$(kc_namespace "$KUBECONFIG")" = monitoring ] || fail "pinned shell followed another shell's namespace"
+  run kswitch --current
+  assert_out_has "This shell is pinned to: prod"
+  assert_out_has "Namespace: monitoring (this shell only)"
+  assert_out_has "Current default config: prod"
+  run kswitch --list
+  assert_out_has "prod (current default, pinned in this shell)"
+}
+
+test_kswitch_hand_set_kubeconfig_counts_as_pinned() {
+  # KUBECONFIG=~/.kube/prod.config set by hand: no overlay, -n writes the file as before
+  make_cluster prod ok default monitoring
+  make_cluster staging ok default monitoring
+  run kswitch staging
+  export KUBECONFIG="$KUBESHELF_CONFIG_DIR/prod.config"
+  run kswitch -n monitoring
+  assert_status 0
+  assert_out_has "Default namespace of prod set to"
+  [ "$(ctx_namespace prod)" = monitoring ] || fail "namespace not saved in prod.config"
+  [ -z "$(ctx_namespace staging)" ] || fail "namespace saved in the default config instead of the pinned one"
+  run kswitch --list
+  assert_out_has "prod (pinned in this shell)"
+  run kswitch staging
+  assert_err_has "this shell is pinned to prod"
+  assert_err_has "kswitch --here -r"
+}
+
+test_kswitch_here_unpin() {
+  make_cluster prod ok default
+  here --here prod
+  KUBECONFIG="$(overlay_of_test):$KUBESHELF_CONFIG_DIR/prod.config" here --here -r
+  assert_status 0
+  assert_out_has "Unpinned this shell from prod"
+  [ "$code" = "unset KUBECONFIG" ] || fail "bad shell code: [$code]"
+  [ -e "$(overlay_of_test)" ] && fail "overlay not deleted"
+  KUBECONFIG=/somewhere/else here --here -r
+  assert_status 1
+  assert_err_has "was not set by kswitch --here"
+  [ -z "$code" ] || fail "KUBECONFIG set by the user must be left alone: [$code]"
+  here --here -r
+  assert_status 0
+  assert_out_has "not pinned"
+}
+
+test_kswitch_here_cleans_stale_overlays() {
+  make_cluster prod ok default
+  mkdir -p "$XDG_RUNTIME_DIR/kubeshelf"
+  sleep 0 & local dead=$!; wait "$dead"
+  touch "$XDG_RUNTIME_DIR/kubeshelf/shell-$dead.kubeconfig"
+  here --here prod
+  [ -e "$XDG_RUNTIME_DIR/kubeshelf/shell-$dead.kubeconfig" ] && fail "stale overlay of a dead shell not removed"
+  [ -e "$(overlay_of_test)" ] || fail "own overlay missing"
+}
+
+test_plugin_kswitch_here_end_to_end() {
+  # The zsh function of the plugin: pin, per-shell namespace, child shell, unpin, exit cleanup
+  make_cluster prod ok default monitoring
+  make_cluster staging ok default
+  run zsh -f -c "
+    source '$ROOT/kubeshelf.plugin.zsh'
+    command kswitch staging >/dev/null
+    kswitch --here prod -n monitoring >/dev/null || exit 9
+    print -r -- \"pinned=\${KUBECONFIG##*:}\"
+    print -r -- \"ns=\$(kubectl config view --minify -o jsonpath='{..namespace}')\"
+    kswitch --here nope 2>/dev/null; print -r -- \"status=\$? still=\${KUBECONFIG##*:}\"
+    zsh -f -c 'source $ROOT/kubeshelf.plugin.zsh; kswitch --here -r >/dev/null'   # child shell unpins itself
+    [[ -f \${KUBECONFIG%%:*} ]] && print 'overlay kept after child unpin'
+    kswitch --here -r >/dev/null
+    print -r -- \"unpinned=\${KUBECONFIG-unset}\"
+    kswitch --here prod >/dev/null; print -r -- \"overlay=\${KUBECONFIG%%:*}\""
+  assert_status 0
+  assert_out_has "pinned=$KUBESHELF_CONFIG_DIR/prod.config"
+  assert_out_has "ns=monitoring"
+  assert_out_has "status=1 still=$KUBESHELF_CONFIG_DIR/prod.config"
+  assert_out_has "overlay kept after child unpin"
+  assert_out_has "unpinned=unset"
+  local overlay; overlay=$(sed -n 's/^overlay=//p' <<< "$out")
+  [ -n "$overlay" ] || fail "no overlay path printed"
+  [ -e "$overlay" ] && fail "overlay not deleted when the shell exited: $overlay"
+  [ -z "$(ctx_namespace prod)" ] || fail "prod.config must not be modified"
+}
+
 test_version_flags() {
   local cmd
   for cmd in kswitch kwhere kopen; do
@@ -473,6 +654,39 @@ EOF
   grep -q 'kwhere monitoring' <<< "$out" || fail "kwhere did not complete 'mon' to 'monitoring': [$out]"
 }
 
+test_completion_kswitch_here_and_pinned_namespace() {
+  # Real compsys run: --here is offered, and -n completes the pinned config's namespaces
+  make_cluster prod ok default
+  make_cluster staging ok default
+  mkdir -p "$KUBESHELF_CACHE_DIR/namespaces"
+  printf 'default\nmonitoring\n' > "$KUBESHELF_CACHE_DIR/namespaces/prod"
+  printf 'default\npayments\n' > "$KUBESHELF_CACHE_DIR/namespaces/staging"
+  ln -s "$KUBESHELF_CONFIG_DIR/staging.config" "$KUBESHELF_CONFIG_DIR/config"
+  local script
+  script=$(cat <<'EOF2'
+zmodload zsh/zpty
+zpty -b z "zsh -f"
+zpty -w z "PS1='> '; fpath=($ROOT/completions \$fpath); autoload -Uz compinit; compinit -u -d $TMP/.zcd; source $ROOT/kubeshelf.plugin.zsh; zstyle ':completion:*' list-max 0; LISTMAX=1000"
+sleep 1; while zpty -r -t z o 2>/dev/null; do :; done
+for line in "kswitch --her" "kswitch -n " "export KUBECONFIG=$KDIR/prod.config" "kswitch -n "; do
+  if [[ $line == export* ]]; then zpty -w z "$line"; sleep 0.5; while zpty -r -t z o 2>/dev/null; do :; done; continue; fi
+  zpty -w -n z "$line"$'\t'; sleep 1
+  out=""; while zpty -r -t z o 2>/dev/null; do out+=$o; done
+  print -r -- "[$line] ${${out//$'\e'\[[0-9;?]#[a-zA-Z]/}//$'\r'/}" | tr '\n' ' '; print
+  zpty -w -n z $'\C-u'; sleep 0.3; while zpty -r -t z o 2>/dev/null; do :; done
+done
+zpty -d z
+EOF2
+)
+  script=${script//\$ROOT/$ROOT}; script=${script//\$TMP/$TMP}; script=${script//\$KDIR/$KUBESHELF_CONFIG_DIR}
+  run zsh -f -c "$script"
+  local lines; mapfile -t lines <<< "$out"
+  { grep -q "kswitch --here" <<< "${lines[0]}" && ! grep -q -- "--help" <<< "${lines[0]}"; } || fail "--her did not complete to --here: [${lines[0]}]"
+  grep -q 'payments' <<< "${lines[1]}" || fail "-n should complete the default config (staging): [${lines[1]}]"
+  grep -q 'monitoring' <<< "${lines[2]}" || fail "-n should complete the pinned config (prod): [${lines[2]}]"
+  grep -q 'payments' <<< "${lines[2]}" && fail "-n completed the default config in a pinned shell: [${lines[2]}]"
+}
+
 test_completion_config_in_words() {
   make_cluster staging ok default
   run zsh_run 'words=(kopen -n x staging ""); CURRENT=5; _kubeshelf_config_in_words'
@@ -490,7 +704,7 @@ pattern="${1:-}"
 passed=0 failed=0
 for t in $(declare -F | awk '{print $3}' | grep '^test_' | grep -- "$pattern"); do
   TMP=$(mktemp -d)
-  export KUBESHELF_CONFIG_DIR="$TMP/kube" KUBESHELF_CACHE_DIR="$TMP/cache" FAKE_CLUSTERS="$TMP/clusters"
+  export KUBESHELF_CONFIG_DIR="$TMP/kube" KUBESHELF_CACHE_DIR="$TMP/cache" FAKE_CLUSTERS="$TMP/clusters" XDG_RUNTIME_DIR="$TMP/run"
   export KUBESHELF_TIMEOUT=5 HOME="$TMP" PATH="$TESTS/fakebin:$ROOT/bin:$PATH"
   unset KUBECONFIG KUBESHELF_DEFAULT_LINK KUBESHELF_CONFIG_SUFFIX KUBESHELF_WRAP_K9S KUBESHELF_K9S_BIN
   mkdir -p "$KUBESHELF_CONFIG_DIR" "$FAKE_CLUSTERS"

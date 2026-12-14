@@ -4,7 +4,7 @@
 # - "get namespace(s)" answers from $FAKE_CLUSTERS/<config name>:
 #     line 1: mode = ok | forbidden | unreachable | slow | hang | never
 #     next lines: namespaces of the cluster
-kubeconfig="${KUBECONFIG:-}"
+kubeconfig=""
 args=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -17,10 +17,14 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "${args[0]}" = "config" ]; then
-  exec "$REAL_KUBECTL" --kubeconfig "$kubeconfig" "${args[@]}"
+  # without --kubeconfig, the real kubectl reads KUBECONFIG itself (it may be a list)
+  exec "$REAL_KUBECTL" ${kubeconfig:+--kubeconfig "$kubeconfig"} "${args[@]}"
 fi
 
-name=$(basename "$kubeconfig")
+# the cluster is named after the kubeconfig file; with a KUBECONFIG list (kswitch --here:
+# OVERLAY:CONFIG_FILE), after the last file
+[ -n "$kubeconfig" ] || kubeconfig="${KUBECONFIG:-}"
+name=$(basename "${kubeconfig##*:}")
 name="${name%"${KUBESHELF_CONFIG_SUFFIX:-.config}"}"
 fixture="$FAKE_CLUSTERS/$name"
 [ -f "$fixture" ] || { echo "fake kubectl: no fixture for $name" >&2; exit 99; }
