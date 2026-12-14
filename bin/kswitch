@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# kswitch - Switch the default kubeconfig (a symlink) and its default namespace
+# kswitch - Switch the default kubeconfig (a symlink) and its default namespace,
+#           or pin only the current shell to a kubeconfig (--here, via the zsh plugin)
 #
 
 # shellcheck source=../lib/common.sh
@@ -11,7 +12,8 @@ show_help() {
 ${BOLD}Usage:${NC} kswitch [OPTIONS] [CONFIG_NAME] [-n NAMESPACE]
 
 Make ${BLUE}$KT_CONFIG_DIR/CONFIG_NAME$KT_SUFFIX${NC} the default kubeconfig by pointing the
-${BLUE}$KT_DEFAULT_LINK${NC} symlink to it. kubectl, helm, k9s... then use it.
+${BLUE}$KT_DEFAULT_LINK${NC} symlink to it. kubectl, helm, k9s... then use it, in every shell.
+With ${CYAN}--here${NC}, only the current shell switches: KUBECONFIG is set there instead.
 
 ${BOLD}Options:${NC}
   ${CYAN}-h, --help${NC}            Show this help message and exit
@@ -21,18 +23,30 @@ ${BOLD}Options:${NC}
   ${CYAN}-r, --remove${NC}          Remove the symlink (no default config)
   ${CYAN}-n, --namespace NS${NC}    Set the default namespace of the (new) current config.
                         Saved in the kubeconfig file itself.
+  ${CYAN}--here${NC}                Pin only this shell to CONFIG_NAME (exports KUBECONFIG);
+                        other shells keep the default. ${CYAN}--here -r${NC} unpins this shell.
+                        Needs the kubeshelf zsh plugin, which defines 'kswitch' as a function.
+
+${BOLD}Notes:${NC}
+  -n saves the namespace in the kubeconfig file, shared by every shell using that config.
+  In a pinned shell (--here), -n only changes the namespace of that shell: the kubeconfig
+  file is left alone.
 
 ${BOLD}Examples:${NC}
   ${YELLOW}kswitch prod${NC}                  # Use prod$KT_SUFFIX as default kubeconfig
   ${YELLOW}kswitch staging -n payments${NC}   # Switch to staging, default namespace 'payments'
   ${YELLOW}kswitch -n kube-system${NC}        # Change the namespace of the current config
   ${YELLOW}kswitch --current${NC}             # Show current config and namespace
+  ${YELLOW}kswitch --here prod${NC}           # Use prod in this shell only
+  ${YELLOW}kswitch --here prod -n payments${NC} # ... in namespace 'payments', for this shell only
+  ${YELLOW}kswitch --here -r${NC}             # Unpin this shell: back to the default
 EOF
 }
 
 list_configs() {
-  local current name
+  local current pinned name
   current=$(kt_current_default)
+  pinned=$(kt_pinned_config)
   echo "Available kubeconfig files:"
   mapfile -t names < <(kt_config_names)
   if [ ${#names[@]} -eq 0 ]; then
@@ -40,8 +54,11 @@ list_configs() {
     return 0
   fi
   for name in "${names[@]}"; do
-    if [ "$name" = "$current" ]; then
-      echo "  ${GREEN}$name${NC} (current default)"
+    local tags=""
+    [ "$name" = "$current" ] && tags="current default"
+    [ "$name" = "$pinned" ] && tags="${tags:+$tags, }pinned in this shell"
+    if [ -n "$tags" ]; then
+      echo "  ${GREEN}$name${NC} ($tags)"
     else
       echo "  $name"
     fi
@@ -49,13 +66,19 @@ list_configs() {
 }
 
 show_current() {
-  local name ns
+  local name ns pinned
+  pinned=$(kt_pinned_config)
+  if [ -n "$pinned" ]; then
+    ns=$(pinned_namespace "$pinned")
+    echo "This shell is pinned to: ${GREEN}$pinned${NC} -> $(kt_pretty_path "$(kt_config_path "$pinned")")"
+    echo "  Namespace: ${ns:-default}$([ -n "$(kt_pinned_overlay)" ] && echo " (this shell only)")"
+  fi
   if [ -L "$KT_DEFAULT_LINK" ]; then
     name=$(kt_current_default)
     ns=$(kt_context_field "$name" namespace)
     echo "Current default config: ${GREEN}$name${NC} -> $(kt_pretty_path "$(readlink "$KT_DEFAULT_LINK")")"
     echo "  Namespace: ${ns:-default}"
-    kt_warn_kubeconfig_override
+    [ -n "$pinned" ] || kt_warn_kubeconfig_override
   elif [ -e "$KT_DEFAULT_LINK" ]; then
     echo "Current default config: regular file (not managed by kswitch)"
     echo "  File: $(kt_pretty_path "$KT_DEFAULT_LINK")"
@@ -97,14 +120,121 @@ switch_config() {
   kt_refresh_ns_cache_bg "$name"
 }
 
-# Set the default namespace of the current config, after checking it exists
+# --here: the zsh function wrapping kswitch evaluates what is written to $KUBESHELF_EVAL_FD
+here_check() {
+  case "${KUBESHELF_EVAL_FD:-}" in
+    [3-9]) { true >&"$KUBESHELF_EVAL_FD"; } 2>/dev/null && return 0 ;;
+  esac
+  kt_error "--here changes the calling shell, which a script cannot do"
+  echo "Load the kubeshelf zsh plugin: it defines 'kswitch' as a shell function that handles --here" >&2
+  return 1
+}
+
+here_emit() { printf '%s\n' "$1" >&"$KUBESHELF_EVAL_FD"; }
+
+# Write the overlay of a pinned shell: the current context of config NAME, with namespace NS
+# (empty: no namespace). Credentials stay in the config file, never in the overlay.
+write_overlay() {
+  local overlay="$1" name="$2" ns="$3" path ctx cluster user tmp
+  path=$(kt_config_path "$name")
+  ctx=$(kubectl --kubeconfig "$path" config current-context 2>/dev/null)
+  if [ -z "$ctx" ]; then
+    kt_error "$name has no current context"
+    return 1
+  fi
+  cluster=$(kt_context_field "$name" cluster)
+  user=$(kt_context_field "$name" user)
+  (umask 077 && mkdir -p "$KT_HERE_DIR") || { kt_error "cannot create $KT_HERE_DIR"; return 1; }
+  tmp=$(mktemp "$KT_HERE_DIR/.overlay.XXXXXX") || return 1
+  if kubectl --kubeconfig "$tmp" config set-context "$ctx" --cluster="$cluster" --user="$user" \
+       ${ns:+--namespace="$ns"} >/dev/null &&
+     kubectl --kubeconfig "$tmp" config use-context "$ctx" >/dev/null &&
+     mv -f "$tmp" "$overlay"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  kt_error "failed to write $overlay"
+  return 1
+}
+
+# Namespace a pinned shell uses: its overlay's, else the config file's
+pinned_namespace() {
+  local overlay
+  overlay=$(kt_pinned_overlay)
+  if [ -n "$overlay" ] && [ -f "$overlay" ]; then
+    kubectl --kubeconfig "$overlay" config view -o jsonpath='{.contexts[0].context.namespace}' 2>/dev/null
+  else
+    kt_context_field "$1" namespace
+  fi
+}
+
+# Remove the overlays of shells that are gone (killed without running their exit hook)
+clean_stale_overlays() {
+  local f pid
+  for f in "$KT_HERE_DIR"/shell-*.kubeconfig; do
+    [ -f "$f" ] || continue
+    pid=${f##*/shell-}; pid=${pid%.kubeconfig}
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    kill -0 "$pid" 2>/dev/null || rm -f "$f"
+  done
+}
+
+# Pin the calling shell to a config (KUBECONFIG=OVERLAY:CONFIG_FILE), leaving the default
+# symlink alone. The overlay starts with the namespace saved in the config file.
+pin_here() {
+  local name="$1" path overlay
+  path=$(kt_config_path "$name")
+  if ! kt_config_exists "$name"; then
+    kt_error "config file $path not found"
+    echo "Run 'kswitch --list' to see available configurations" >&2
+    return 1
+  fi
+  case "$path" in *:*) kt_error "--here cannot pin a path containing ':' ($path)"; return 1 ;; esac
+  case "${KUBESHELF_SHELL_PID:-}" in
+    ''|*[!0-9]*) kt_error "--here: KUBESHELF_SHELL_PID not set (is the zsh plugin up to date?)"; return 1 ;;
+  esac
+  clean_stale_overlays
+  overlay="$KT_HERE_DIR/shell-$KUBESHELF_SHELL_PID.kubeconfig"
+  write_overlay "$overlay" "$name" "$(kt_context_field "$name" namespace)" || return 1
+  here_emit "export KUBECONFIG=$(printf '%q' "$overlay:$path")"
+  echo "Pinned this shell to: ${GREEN}$name${NC} (other shells keep the default)"
+  [ -n "$NAMESPACE" ] || echo "  Namespace: $(kubectl --kubeconfig "$overlay" config view -o jsonpath='{.contexts[0].context.namespace}' 2>/dev/null | sed 's/^$/default/')"
+  kt_refresh_ns_cache_bg "$name"
+}
+
+unpin_here() {
+  local pinned current overlay
+  pinned=$(kt_pinned_config)
+  if [ -n "$pinned" ]; then
+    overlay=$(kt_pinned_overlay)
+    # only the shell that created the overlay deletes it (a child shell inherits KUBECONFIG)
+    [ -n "$overlay" ] && [ "$overlay" = "$KT_HERE_DIR/shell-${KUBESHELF_SHELL_PID:-}.kubeconfig" ] && rm -f "$overlay"
+    here_emit "unset KUBECONFIG"
+    current=$(kt_current_default)
+    echo "Unpinned this shell from $pinned, back to the default: ${GREEN}${current:-none}${NC}"
+  elif [ -n "${KUBECONFIG:-}" ]; then
+    kt_warn "KUBECONFIG ($KUBECONFIG) was not set by kswitch --here: left untouched"
+    return 1
+  else
+    echo "This shell is not pinned"
+  fi
+}
+
+# Config the current shell uses: the one it is pinned to, else the default symlink's
+current_config() {
+  local pinned
+  pinned=$(kt_pinned_config)
+  if [ -n "$pinned" ]; then printf '%s\n' "$pinned"; else kt_current_default; fi
+}
+
+# Set the default namespace of a config, after checking it exists.
+# With OVERLAY (pinned shell), only that shell's overlay is written, not the config file.
 set_namespace() {
-  local ns="$1" name out ctx_ns
-  if [ ! -L "$KT_DEFAULT_LINK" ]; then
+  local name="$1" ns="$2" overlay="${3:-}" out ctx_ns
+  if [ -z "$name" ]; then
     kt_error "no current config (run 'kswitch CONFIG_NAME -n $ns')"
     return 1
   fi
-  name=$(kt_current_default)
 
   if out=$(kt_kubectl "$name" get namespace "$ns" -o name 2>&1); then
     :
@@ -122,9 +252,12 @@ set_namespace() {
     kt_warn "cluster unreachable, cannot verify namespace '$ns' (saving it anyway)"
   fi
 
-  if kubectl --kubeconfig "$(kt_config_path "$name")" config set-context --current --namespace="$ns" >/dev/null; then
+  if [ -n "$overlay" ]; then
+    write_overlay "$overlay" "$name" "$ns" || return 1
+    echo "Namespace of $name set to: ${GREEN}$ns${NC} (this shell only)"
+  elif kubectl --kubeconfig "$(kt_config_path "$name")" config set-context --current --namespace="$ns" >/dev/null; then
     echo "Default namespace of $name set to: ${GREEN}$ns${NC}"
-    [ -n "$CONFIG" ] || kt_warn_kubeconfig_override
+    [ -n "$CONFIG" ] || [ -n "$(kt_pinned_config)" ] || kt_warn_kubeconfig_override
   else
     kt_error "failed to set namespace"
     return 1
@@ -135,6 +268,7 @@ set_namespace() {
 ACTION=""
 CONFIG=""
 NAMESPACE=""
+HERE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) show_help; exit 0 ;;
@@ -142,6 +276,7 @@ while [ $# -gt 0 ]; do
     -l|--list) ACTION=list ;;
     -c|--current) ACTION=current ;;
     -r|--remove) ACTION=remove ;;
+    --here) HERE=1 ;;
     -n|--namespace)
       shift
       [ -n "${1:-}" ] || { kt_error "-n requires a namespace"; exit 1; }
@@ -167,18 +302,35 @@ fi
 case "$ACTION" in
   list) list_configs; exit 0 ;;
   current) show_current; exit 0 ;;
-  remove) remove_link; exit $? ;;
+  remove)
+    if [ -n "$HERE" ]; then here_check && unpin_here; else remove_link; fi
+    exit $?
+    ;;
 esac
+
+if [ -n "$HERE" ] && [ -z "$CONFIG" ]; then
+  kt_error "--here needs a CONFIG_NAME (or -r to unpin this shell)"
+  exit 1
+fi
 
 if [ -z "$CONFIG" ] && [ -z "$NAMESPACE" ]; then
   list_configs
   exit 1
 fi
 
-if [ -n "$CONFIG" ]; then
+if [ -n "$HERE" ]; then
+  { here_check && pin_here "$CONFIG"; } || exit 1
+elif [ -n "$CONFIG" ]; then
   switch_config "$CONFIG" || exit 1
 fi
 if [ -n "$NAMESPACE" ]; then
-  set_namespace "$NAMESPACE" || exit 1
+  if [ -n "$HERE" ]; then
+    # the overlay pin_here just wrote (KUBECONFIG is only exported once kswitch returns)
+    set_namespace "$CONFIG" "$NAMESPACE" "$KT_HERE_DIR/shell-$KUBESHELF_SHELL_PID.kubeconfig" || exit 1
+  elif [ -z "$CONFIG" ] && [ -n "$(kt_pinned_overlay)" ]; then
+    set_namespace "$(kt_pinned_config)" "$NAMESPACE" "$(kt_pinned_overlay)" || exit 1
+  else
+    set_namespace "${CONFIG:-$(current_config)}" "$NAMESPACE" || exit 1
+  fi
 fi
 exit 0

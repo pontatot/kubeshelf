@@ -1,6 +1,11 @@
 #compdef kswitch
 local _kt_config
 _kt_config=$(_kubeshelf_config_in_words)
+local _kt_dir=${KUBESHELF_CONFIG_DIR:-$HOME/.kube} _kt_suffix=${KUBESHELF_CONFIG_SUFFIX:-.config}
+local _kt_pin=${KUBECONFIG##*:}   # pinned shell: KUBECONFIG=OVERLAY:CONFIG_FILE (kswitch --here)
+if [[ -z $_kt_config && $_kt_pin == $_kt_dir/*$_kt_suffix && -f $_kt_pin && ! -L $_kt_pin ]]; then
+  _kt_config=${${_kt_pin:t}%$_kt_suffix}
+fi
 if [[ -z $_kt_config ]]; then
   # namespace of the current default config
   local link=${KUBESHELF_DEFAULT_LINK:-${KUBESHELF_CONFIG_DIR:-$HOME/.kube}/config}
@@ -12,5 +17,6 @@ _arguments -s \
   '(- *)'{-l,--list}'[list available kubeconfigs]' \
   '(- *)'{-c,--current}'[show current default config and namespace]' \
   '(- *)'{-r,--remove}'[remove the default kubeconfig symlink]' \
+  '--here[only switch this shell (sets KUBECONFIG); with -r, unpin it]' \
   '(-n --namespace)'{-n,--namespace}'[set the default namespace]:namespace:_kubeshelf_ns' \
   '1:kubeconfig:_kubeshelf_configs'

@@ -26,7 +26,7 @@ $ kopen -n payments          # k9s on the cluster that has 'payments', pick one 
 
 | Command | What it does |
 |---|---|
-| `kswitch <config> [-n ns]` | Make `<config>` the default kubeconfig (`~/.kube/config` becomes a symlink to it), optionally saving its default namespace |
+| `kswitch <config> [-n ns]` | Make `<config>` the default kubeconfig (`~/.kube/config` becomes a symlink to it), optionally saving its default namespace. With `--here`, only the current shell switches |
 | `kwhere [-p] [-q] <ns>` | List the configs whose cluster has namespace `<ns>`, querying all clusters in parallel |
 | `kopen [<config>] [-n ns] [k9s options]` | Open [k9s](https://k9scli.io) on a config and/or namespace. With only `-n`, it finds the cluster first |
 
@@ -106,6 +106,9 @@ kswitch staging -n payments    # switch and save 'payments' as default namespace
 kswitch -n kube-system         # change the namespace of the current config
 kswitch --current              # current config and namespace
 kswitch --remove               # remove the symlink
+kswitch --here prod            # this shell only (sets KUBECONFIG); other shells keep the default
+kswitch --here prod -n payments  # ... and 'payments' as namespace, for this shell only
+kswitch --here -r              # unpin this shell
 
 kwhere monitoring              # configs whose cluster has 'monitoring'
 kwhere -p payments             # substring match, shows the matching namespaces
@@ -125,6 +128,16 @@ Notes:
   If the credentials are limited to one namespace, it refuses to save any other.
 - `kswitch` works by changing what `~/.kube/config` points to. If `KUBECONFIG` is set in your
   shell, kubectl ignores that file: `kswitch` warns about it (`unset KUBECONFIG` to fix).
+- `kswitch --here <config>` pins only the current shell, by exporting `KUBECONFIG`: handy to
+  keep a terminal on prod while others move around. It needs the zsh plugin, which defines
+  `kswitch` as a shell function (a script cannot change its parent shell). Like `cd`, it has
+  no effect when piped (`kswitch --here prod | less` only pins a subshell). In a pinned shell,
+  `kswitch -n` and `kswitch --current` act on the pinned config, and `kswitch --here -r` unpins.
+- In a pinned shell, the namespace is the shell's own: `-n` does not touch the kubeconfig file,
+  and a namespace saved from another shell does not move it. It lives in a small overlay file
+  (`KUBECONFIG=<overlay>:~/.kube/<config>.config`; the overlay holds the context only, no
+  credentials) under `$XDG_RUNTIME_DIR/kubeshelf`, deleted on unpin or when the shell exits.
+  kubectl, helm and k9s all read it.
 - `kwhere` exits with status 1 when nothing matches, so it can be used in scripts.
   Unreachable clusters are listed on stderr (hidden with `-q`).
 - Configs whose credentials cannot list namespaces (namespace-scoped service accounts)
