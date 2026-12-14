@@ -169,6 +169,27 @@ export KUBESHELF_WRAP_K9S=1      # in ~/.zshrc, before `source $ZSH/oh-my-zsh.sh
 
 `k9s` then behaves like `kopen` (with completion); `command k9s` still runs the real binary.
 
+## Using kubeshelf with AI coding agents
+
+[`skills/kubeshelf/SKILL.md`](skills/kubeshelf/SKILL.md) is an
+[agent skill](https://docs.claude.com/en/docs/claude-code/skills) that teaches Claude Code
+(or any agent that reads `SKILL.md` files) how to work on your clusters with kubeshelf:
+find the cluster with `kwhere` or `kswitch --current`, then run every command with an
+explicit `--kubeconfig ~/.kube/<config>.config`. It never runs `kswitch` to "get onto" a
+cluster (that would move all your other shells), and it never opens `kopen`. It also sets
+safety defaults: read-only unless you ask, production treated as sensitive, secrets masked,
+kubeconfig files never printed.
+
+To install it for Claude Code, link it into your personal skills:
+
+```sh
+mkdir -p ~/.claude/skills
+ln -s ~/.oh-my-zsh/custom/plugins/kubeshelf/skills/kubeshelf ~/.claude/skills/kubeshelf
+```
+
+The link follows `git pull`. To add your own rules (cluster names, what the agent may change),
+copy the file instead of linking it and edit the copy.
+
 ## Settings
 
 Environment variables: **export** them in `~/.zshrc` before the plugin is loaded (e.g.
@@ -195,6 +216,7 @@ kubeshelf/
 ├── lib/common.sh           # shared settings and helpers
 ├── completions/            # zsh completions (_kswitch, _kwhere, _kopen + helpers)
 ├── tests/                  # dependency-free test suite with a fake kubectl
+├── skills/kubeshelf/       # agent skill (SKILL.md) for using kubeshelf from Claude Code
 └── demo/                   # README demo: scripted asciinema session on fake clusters
 ```
 

@@ -698,6 +698,22 @@ test_pages_recording_in_sync() {
   grep -q 'AsciinemaPlayer.create("demo.cast"' "$ROOT/docs/index.html" || fail "docs/index.html does not play demo.cast"
 }
 
+# The agent skill must not mention options the commands don't have
+test_skill_options_exist() {
+  local skill="$ROOT/skills/kubeshelf/SKILL.md" cmd line opt help
+  grep -q '^name: kubeshelf$' "$skill" || fail "SKILL.md frontmatter lacks 'name: kubeshelf'"
+  grep -q '^description: .' "$skill" || fail "SKILL.md frontmatter lacks a description"
+  for cmd in kswitch kwhere kopen; do
+    help=$("$ROOT/bin/$cmd" --help)
+    # each use of the command, up to a backtick, pipe, ; or comment
+    while IFS= read -r line; do
+      for opt in $(grep -oE -- '(^|[ [])--?[a-zA-Z][a-z-]*' <<< "$line" | tr -d '['); do
+        grep -qE -- "(^|[ ,])$opt([ ,]|$)" <<< "$help" || fail "SKILL.md uses '$cmd $opt', not in $cmd --help"
+      done
+    done < <(grep -oE "\b$cmd( [^\`|;#]*)?" "$skill")
+  done
+}
+
 # --- runner --------------------------------------------------------------------
 
 pattern="${1:-}"

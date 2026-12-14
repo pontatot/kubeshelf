@@ -6,6 +6,11 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `skills/kubeshelf/SKILL.md`: an agent skill for Claude Code that uses kubeshelf safely
+  (explicit `--kubeconfig`, read-only by default, never switches the user's shells).
+  A test checks that every option it mentions exists.
+
 ## [0.2.0]
 
 ### Added
